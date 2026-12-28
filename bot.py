@@ -1,71 +1,12 @@
-import os, json, ssl, socket, base64, struct
-from urllib.parse import urlparse
+import json, urllib.request
 
-SYMBOL = os.getenv("SYMBOL", "R_100")
-
-class WS:
-    def __init__(self, url):
-        u = urlparse(url)
-        self.sock = ssl.create_default_context().wrap_socket(
-            socket.create_connection((u.hostname, 443), timeout=20),
-            server_hostname=u.hostname)
-        key = base64.b64encode(os.urandom(16)).decode()
-        path = u.path + (f"?{u.query}" if u.query else "")
-        req = (f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\n"
-               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-               "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36\r\n"
-               "Origin: https://app.deriv.com\r\n\r\n")
-        self.sock.sendall(req.encode())
-        resp = b""
-        while b"\r\n\r\n" not in resp:
-            resp += self.sock.recv(4096)
-        if b" 101 " not in resp.split(b"\r\n")[0]:
-            raise RuntimeError(resp.decode(errors="ignore")[:500])
-        self.buf = resp.split(b"\r\n\r\n", 1)[1]
-
-    def send(self, obj):
-        data = json.dumps(obj).encode()
-        mask = os.urandom(4)
-        header = bytearray([0x81])
-        if len(data) < 126:
-            header.append(0x80 | len(data))
-        elif len(data) < 65536:
-            header.append(0x80 | 126); header += struct.pack(">H", len(data))
-        else:
-            header.append(0x80 | 127); header += struct.pack(">Q", len(data))
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-        self.sock.sendall(bytes(header) + mask + masked)
-
-    def recv(self):
-        def read(n):
-            while len(self.buf) < n:
-                chunk = self.sock.recv(4096)
-                if not chunk: raise RuntimeError("Connection closed")
-                self.buf += chunk
-            out, self.buf = self.buf[:n], self.buf[n:]
-            return out
-        payload = b""
-        while True:
-            b1, b2 = read(2)
-            fin, opcode, length = b1 & 0x80, b1 & 0x0f, b2 & 0x7f
-            if length == 126: length = struct.unpack(">H", read(2))[0]
-            elif length == 127: length = struct.unpack(">Q", read(8))[0]
-            if b2 & 0x80: read(4)
-            data = read(length)
-            if opcode == 9:  # ping, ignore
-                continue
-            payload += data
-            if fin:
-                return json.loads(payload.decode())
-
-    def call(self, obj):
-        self.send(obj)
-        while True:
-            msg = self.recv()
-            if "error" in msg:
-                raise RuntimeError(msg["error"].get("message", msg))
-            return msg
+def fetch(bar):
+    url = f"https://www.okx.com/api/v5/market/candles?instId=XAU-USDT-SWAP&bar={bar}&limit=100"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read())["data"]
+    data.reverse()
+    return [(float(x[2]), float(x[3]), float(x[4])) for x in data]  # high, low, close
 
 def ema(values, period):
     k = 2 / (period + 1)
@@ -74,15 +15,39 @@ def ema(values, period):
         out = v * k + out * (1 - k)
     return out
 
+def rsi(values, period=14):
+    gains = losses = 0
+    for i in range(len(values) - period, len(values)):
+        d = values[i] - values[i - 1]
+        gains += max(d, 0); losses += max(-d, 0)
+    return 100 if losses == 0 else 100 - 100 / (1 + gains / losses)
+
 def main():
-    ws = WS("wss://api.derivws.com/trading/v1/options/ws/public")
-    print("Connected to Deriv public endpoint")
-    data = ws.call({"ticks_history": SYMBOL, "count": 100, "end": "latest",
-                    "style": "candles", "granularity": 60})
-    closes = [float(c["close"]) for c in data["candles"]]
-    fast, slow = ema(closes, 9), ema(closes, 21)
-    print(f"{SYMBOL} price={closes[-1]} EMA9={fast:.4f} EMA21={slow:.4f}")
-    print("Signal:", "CALL" if fast > slow else "PUT")
+    m15 = fetch("15m")
+    h1 = fetch("1H")
+    closes = [c[2] for c in m15]
+    hcloses = [c[2] for c in h1]
+    price = closes[-1]
+    bull = bear = 0
+    ema(hcloses, 20) > ema(hcloses, 50) and (bull := bull + 2) or (bear := bear + 2)
+    ema(closes, 20) > ema(closes, 50) and (bull := bull + 2) or (bear := bear + 2)
+    price > ema(closes, 20) and (bull := bull + 2) or (bear := bear + 2)
+    ema(closes, 12) > ema(closes, 26) and (bull := bull + 2) or (bear := bear + 2)
+    r = rsi(closes)
+    if 52 < r < 72: bull += 2
+    elif 28 < r < 48: bear += 2
+
+    atr = sum(max(m15[i][0] - m15[i][1], abs(m15[i][0] - closes[i-1]), abs(m15[i][1] - closes[i-1])) for i in range(len(m15)-14, len(m15))) / 14
+    score = max(bull, bear)
+    signal = "BUY" if bull >= 8 else "SELL" if bear >= 8 else "WAIT"
+
+    print(f"XAUUSD price={price:.2f} RSI={r:.1f} Bull={bull}/10 Bear={bear}/10")
+    print("SIGNAL:", signal, f"{score}/10")
+    if signal != "WAIT":
+        sl = price - 1.5 * atr if signal == "BUY" else price + 1.5 * atr
+        tp = price + 3 * atr if signal == "BUY" else price - 3 * atr
+        print(f"Entry {price:.2f}  SL {sl:.2f}  TP {tp:.2f}  RR 1:2")
+        print("Place manually in Exness MT5 demo, 0.01 lot")
 
 if __name__ == "__main__":
     main()
