@@ -1,83 +1,114 @@
-import os, json, hashlib, urllib.request, urllib.parse
+import os, json, ssl, socket, base64, hashlib, struct, time
+from urllib.parse import urlparse
 
-BASE = "https://api.fundedops.com/v1"
-KEY = os.environ["FUNDEDOPS_API_KEY"]
-DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
-WANTED = ["XAUUSD", "EURUSD"]
-LOT = 0.01
+APP_ID = os.getenv("DERIV_APP_ID", "1089")
+TOKEN = os.getenv("DERIV_TOKEN", "")
+SYMBOL = os.getenv("SYMBOL", "R_100")
+STAKE = float(os.getenv("STAKE", "1"))
 
-def call(method, path, body=None, headers=None):
-    req = urllib.request.Request(BASE + path, method=method,
-        data=json.dumps(body).encode() if body else None,
-        headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json", **(headers or {})})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        print(method, path, e.code, e.read().decode()[:500]); raise
+class WS:
+    def __init__(self, url):
+        u = urlparse(url)
+        self.sock = ssl.create_default_context().wrap_socket(
+            socket.create_connection((u.hostname, 443), timeout=20),
+            server_hostname=u.hostname
+        )
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET {u.path}?{u.query} HTTP/1.1\r\n"
+            f"Host: {u.hostname}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36\r\n"
+            "Origin: https://app.deriv.com\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += self.sock.recv(4096)
+        if b"101" not in resp.split(b"\r\n")[0]:
+            raise RuntimeError(resp.decode(errors="ignore")[:500])
+        self.buf = resp.split(b"\r\n\r\n", 1)[1]
 
-def items(data):
-    if isinstance(data, list): return data
-    for k in ("accounts","positions","symbols","candles","data","items"):
-        if isinstance(data.get(k), list): return data[k]
-    return []
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        if len(data) < 126:
+            header.append(0x80 | len(data))
+        elif len(data) < 65536:
+            header.append(0x80 | 126); header += struct.pack(">H", len(data))
+        else:
+            header.append(0x80 | 127); header += struct.pack(">Q", len(data))
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + mask + masked)
 
-def ema(vals, n):
-    k = 2/(n+1); out = vals[0]
-    for v in vals[1:]: out = v*k + out*(1-k)
+    def recv(self):
+        def read(n):
+            while len(self.buf) < n:
+                chunk = self.sock.recv(4096)
+                if not chunk: raise RuntimeError("Connection closed")
+                self.buf += chunk
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+        payload = b""
+        while True:
+            b1, b2 = read(2)
+            fin, length = b1 & 0x80, b2 & 0x7f
+            if length == 126: length = struct.unpack(">H", read(2))[0]
+            elif length == 127: length = struct.unpack(">Q", read(8))[0]
+            if b2 & 0x80: read(4)
+            payload += read(length)
+            if fin: return json.loads(payload.decode())
+
+    def call(self, obj):
+        self.send(obj)
+        while True:
+            msg = self.recv()
+            if "error" in msg:
+                raise RuntimeError(msg["error"].get("message", msg))
+            return msg
+
+def ema(values, period):
+    k = 2 / (period + 1)
+    out = values[0]
+    for v in values[1:]:
+        out = v * k + out * (1 - k)
     return out
 
-def rsi(closes, n=14):
-    gains = losses = 0
-    for a,b in zip(closes[-n-1:-1], closes[-n:]):
-        d = b-a; gains += max(d,0); losses += max(-d,0)
-    return 100 if losses == 0 else 100 - 100/(1 + (gains/n)/(losses/n))
+def main():
+    ws = WS(f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}")
+    print("Connected to Deriv")
 
-def atr(bars, n=14):
-    trs = []
-    for prev, cur in zip(bars[-n-1:-1], bars[-n:]):
-        trs.append(max(cur["high"]-cur["low"], abs(cur["high"]-prev["close"]), abs(cur["low"]-prev["close"])))
-    return sum(trs)/len(trs)
+    if TOKEN:
+        auth = ws.call({"authorize": TOKEN})
+        print("Authorized:", auth["authorize"].get("loginid"), auth["authorize"].get("balance"))
+    else:
+        print("No DERIV_TOKEN secret, signal only mode")
 
-accounts = items(call("GET", "/accounts"))
-print("Accounts found:", len(accounts))
-if not accounts:
-    print("No MT5 account connected yet. Connect it in FundedOps, then run again."); raise SystemExit
-acc = accounts[0]
-aid = acc.get("id") or acc.get("accountId")
-print("Using account:", aid, "tradeAllowed:", acc.get("tradeAllowed"))
+    data = ws.call({
+        "ticks_history": SYMBOL, "count": 100, "end": "latest",
+        "style": "candles", "granularity": 60
+    })
+    closes = [float(c["close"]) for c in data["candles"]]
+    fast, slow = ema(closes, 9), ema(closes, 21)
+    print(f"{SYMBOL} price={closes[-1]} EMA9={fast:.4f} EMA21={slow:.4f}")
 
-positions = items(call("GET", f"/accounts/{aid}/positions"))
-open_symbols = {p.get("symbol","").upper() for p in positions}
-symbols = [s.get("name") or s.get("symbol") or s for s in items(call("GET", f"/accounts/{aid}/symbols"))]
-print("Open positions:", open_symbols)
+    contract = "CALL" if fast > slow else "PUT"
+    print("Signal:", contract)
 
-for want in WANTED:
-    symbol = next((s for s in symbols if isinstance(s,str) and s.upper().startswith(want)), want)
-    if symbol.upper() in open_symbols:
-        print(symbol, "already open, skip"); continue
-    q = urllib.parse.urlencode({"symbol": symbol, "timeframe": "M15", "limit": 120})
-    bars = items(call("GET", f"/accounts/{aid}/candles?{q}"))
-    bars = [{k: float(b[k]) for k in ("open","high","low","close")} | {"time": b.get("time")} for b in bars]
-    if len(bars) < 60:
-        print(symbol, "not enough candles", len(bars)); continue
-    closed = bars[:-1]  # drop forming candle
-    closes = [b["close"] for b in closed]
-    fast_now, slow_now = ema(closes,20), ema(closes,50)
-    fast_prev, slow_prev = ema(closes[:-1],20), ema(closes[:-1],50)
-    r, a, price = rsi(closes), atr(closed), closes[-1]
-    side = None
-    if fast_prev <= slow_prev and fast_now > slow_now and 50 < r < 70: side = "buy"
-    if fast_prev >= slow_prev and fast_now < slow_now and 30 < r < 50: side = "sell"
-    print(symbol, "price", price, "EMA20", round(fast_now,5), "EMA50", round(slow_now,5), "RSI", round(r,1), "signal", side)
-    if not side: continue
-    sl = price - 1.5*a if side=="buy" else price + 1.5*a
-    tp = price + 3*a if side=="buy" else price - 3*a
-    digits = 2 if want=="XAUUSD" else 5
-    order = {"type": side, "symbol": symbol, "volume": LOT,
-             "stopLoss": round(sl,digits), "takeProfit": round(tp,digits),
-             "comment": "KARAN", "magic": 1701}
-    print("ORDER", order, "DRY_RUN", DRY_RUN)
-    if DRY_RUN: continue
-    idem = hashlib.sha256(f"{symbol}-{closed[-1]['time']}-{side}".encode()).hexdigest()
-    print(call("POST", f"/accounts/{aid}/orders", order, {"Idempotency-Key": idem}))
+    if not TOKEN:
+        return
+
+    proposal = ws.call({
+        "proposal": 1, "amount": STAKE, "basis": "stake",
+        "contract_type": contract, "currency": "USD",
+        "duration": 5, "duration_unit": "t", "symbol": SYMBOL
+    })["proposal"]
+    print("Proposal:", proposal["id"], proposal.get("ask_price"))
+
+    buy = ws.call({"buy": proposal["id"], "price": proposal["ask_price"]})
+    print("Bought:", buy["buy"].get("contract_id"), "balance:", buy["buy"].get("balance_after"))
+
+if __name__ == "__main__":
+    main()
